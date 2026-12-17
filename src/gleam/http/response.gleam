@@ -58,6 +58,10 @@ pub fn get_header(
 /// Header keys are always lowercase in `gleam_http`. To use any uppercase
 /// letter is invalid.
 ///
+/// Header values are not escaped by this function. If your value contains
+/// characters such as `\r\n` remove them or encode them with base64
+/// encoding or similar.
+///
 pub fn set_header(
   response: Response(body),
   key: String,
@@ -74,6 +78,10 @@ pub fn set_header(
 ///
 /// Header keys are always lowercase in `gleam_http`. To use any uppercase
 /// letter is invalid.
+///
+/// Header values are not escaped by this function. If your value contains
+/// characters such as `\r\n` remove them or encode them with base64
+/// encoding or similar.
 ///
 pub fn prepend_header(
   response: Response(body),
@@ -130,6 +138,15 @@ pub fn get_cookies(resp: Response(body)) -> List(#(String, String)) {
 }
 
 /// Set a cookie value for a client
+///
+/// All cookies should be stored in a single header named `cookie`.
+/// There should be at most one header with the name `cookie`, otherwise this
+/// function cannot guarentee that previous cookies with the same name are
+/// replaced.
+///
+/// Cookie values are not escaped by this function. If your value contains
+/// characters such as `;` or `\r\n` remove them or encode them with base64
+/// encoding or similar.
 ///
 pub fn set_cookie(
   response: Response(body),

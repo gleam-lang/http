@@ -93,6 +93,10 @@ pub fn set_header(
 /// Parse a list of cookies from a header string. Any malformed cookies will be
 /// discarded.
 ///
+/// Cookie values are not escaped by this function. If your value contains
+/// characters such as `;` or `\r\n` remove them or encode them with base64
+/// encoding or similar.
+///
 /// ## Backwards compatibility
 ///
 /// RFC 6265 states that cookies in the cookie header should be separated by a
