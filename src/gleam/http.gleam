@@ -2,11 +2,21 @@
 
 import gleam/bit_array
 import gleam/bool
+import gleam/int
 import gleam/list
 import gleam/result
 import gleam/string
 import gleam/uri
 import splitter
+
+// The compiler currently emits generic runtime encoding code for BitArray
+// string constants. We store the ones we use in hot loops inside constants
+// here, so we convert them only once instead of every time we use them.
+const colon = <<":">>
+
+const cr = <<"\r">>
+
+const crlf = <<"\r\n">>
 
 /// HTTP standard methods as defined by [RFC 2616](https://tools.ietf.org/html/rfc2616),
 /// [RFC 5789](https://tools.ietf.org/html/rfc5789),
@@ -316,8 +326,14 @@ fn do_parse_multipart_headers(
           })
       }
 
-    // The headers start with a preamble we need to skip.
-    _ -> skip_preamble(data, boundary, boundary_bytes)
+    // Only skip a preamble once we can rule out an opening boundary.
+    <<_, _, _:size(boundary_bytes)-bytes, _:bits>> ->
+      skip_preamble(data, boundary, boundary_bytes)
+
+    _ ->
+      more_please_headers(data, fn(data) {
+        do_parse_multipart_headers(data, boundary, boundary_bytes)
+      })
   }
 }
 
@@ -365,7 +381,8 @@ fn do_parse_headers(data: BitArray) -> Result(MultipartHeaders, Nil) {
     <<"\r\n\r\n", data:bytes>> -> Ok(MultipartHeaders([], remaining: data))
 
     // Skip the line break after the boundary.
-    <<"\r\n", data:bytes>> -> parse_header_name(data, [])
+    <<"\r\n", data:bytes>> ->
+      parse_header_name(data, [], multipart_header_patterns())
 
     <<"\r">> | <<>> -> more_please_headers(data, do_parse_headers)
 
@@ -373,41 +390,35 @@ fn do_parse_headers(data: BitArray) -> Result(MultipartHeaders, Nil) {
   }
 }
 
+type MultipartHeaderPatterns {
+  MultipartHeaderPatterns(colon: BinaryPattern, crlf: BinaryPattern)
+}
+
+fn multipart_header_patterns() {
+  MultipartHeaderPatterns(colon: compile(colon), crlf: compile(crlf))
+}
+
 fn parse_header_name(
   data: BitArray,
   headers: List(#(String, String)),
+  patterns: MultipartHeaderPatterns,
 ) -> Result(MultipartHeaders, Nil) {
   case data {
     // We first have to skip all whitespace preceding the name.
-    <<" ", rest:bits>> | <<"\t", rest:bits>> -> parse_header_name(rest, headers)
-    <<_, _:bits>> -> parse_header_name_loop(data, headers, <<>>)
-
-    // We don't have enough bits to make a choice and will have to wait for more
-    // to come.
-    _ -> more_please_headers(data, parse_header_name(_, headers))
-  }
-}
-
-fn parse_header_name_loop(
-  data: BitArray,
-  headers: List(#(String, String)),
-  name: BitArray,
-) {
-  case data {
-    // We've found the end of the header, we can now start parsing its value.
-    <<":", data:bits>> ->
-      case bit_array.to_string(name) {
-        Ok(name) -> parse_header_value(data, headers, name)
-        Error(Nil) -> Error(Nil)
+    <<" ", rest:bits>> | <<"\t", rest:bits>> ->
+      parse_header_name(rest, headers, patterns)
+    _ ->
+      case split_binary_once(data, patterns.colon) {
+        // We've found the end of the header, we can now start parsing its value.
+        Split(name, rest) -> {
+          use name <- result.try(bit_array.to_string(name))
+          parse_header_value(rest, headers, name, patterns)
+        }
+        // We don't have enough bits to make a choice and will have to wait for more
+        // to come.
+        NoMatch ->
+          more_please_headers(data, parse_header_name(_, headers, patterns))
       }
-
-    // Otherwise the character belongs to the header.
-    <<char, data:bits>> ->
-      parse_header_name_loop(data, headers, <<name:bits, char>>)
-
-    // We don't have enough bits to make a choice and have to wait for more to
-    // come.
-    _ -> more_please_headers(data, parse_header_name_loop(_, headers, name))
   }
 }
 
@@ -415,17 +426,20 @@ fn parse_header_value(
   data: BitArray,
   headers: List(#(String, String)),
   name: String,
+  patterns: MultipartHeaderPatterns,
 ) {
   case data {
     // We first have to skip all whitespace preceding the value.
     <<" ", rest:bits>> | <<"\t", rest:bits>> ->
-      parse_header_value(rest, headers, name)
+      parse_header_value(rest, headers, name, patterns)
 
-    <<_, _:bits>> -> parse_header_value_loop(data, headers, name, <<>>)
+    <<_, _:bits>> ->
+      parse_header_value_loop(data, headers, name, <<>>, patterns)
 
     // We don't have enough bits to make a choice and will have to wait for more
     // to come.
-    _ -> more_please_headers(data, parse_header_value(_, headers, name))
+    _ ->
+      more_please_headers(data, parse_header_value(_, headers, name, patterns))
   }
 }
 
@@ -434,33 +448,37 @@ fn parse_header_value_loop(
   headers: List(#(String, String)),
   name: String,
   value: BitArray,
+  patterns: MultipartHeaderPatterns,
 ) -> Result(MultipartHeaders, Nil) {
-  case data {
-    // We need at least 4 bytes to check for the end of the headers.
-    <<>> | <<_>> | <<_, _>> | <<_, _, _>> ->
+  // We need two bytes after the line break to check for the end of the headers.
+  case split_binary_once(data, patterns.crlf) {
+    Split(part, <<_, _, _:bits>> as rest) -> {
+      let value = append_bits(value, part)
+      case rest {
+        // We first have to skip all whitespace preceding the value.
+        <<" ", data:bytes>> | <<"\t", data:bytes>> ->
+          parse_header_value_loop(data, headers, name, value, patterns)
+
+        // We reached 2 sets of CRLF immediately following each other, marking
+        // the end of the headers.
+        <<"\r\n", data:bytes>> -> {
+          use value <- result.map(bit_array.to_string(value))
+          let headers =
+            list.reverse([#(string.lowercase(name), value), ..headers])
+          MultipartHeaders(headers:, remaining: data)
+        }
+
+        _ -> {
+          use value <- result.try(bit_array.to_string(value))
+          let headers = [#(string.lowercase(name), value), ..headers]
+          parse_header_name(rest, headers, patterns)
+        }
+      }
+    }
+    _ ->
       more_please_headers(data, fn(data) {
-        parse_header_value_loop(data, headers, name, value)
+        parse_header_value_loop(data, headers, name, value, patterns)
       })
-
-    <<"\r\n\r\n", data:bytes>> -> {
-      use value <- result.map(bit_array.to_string(value))
-      let headers = list.reverse([#(string.lowercase(name), value), ..headers])
-      MultipartHeaders(headers:, remaining: data)
-    }
-
-    <<"\r\n ", data:bytes>> | <<"\r\n\t", data:bytes>> ->
-      parse_header_value_loop(data, headers, name, value)
-
-    <<"\r\n", data:bytes>> -> {
-      use value <- result.try(bit_array.to_string(value))
-      let headers = [#(string.lowercase(name), value), ..headers]
-      parse_header_name(data, headers)
-    }
-
-    <<char, rest:bytes>> ->
-      parse_header_value_loop(rest, headers, name, <<value:bits, char>>)
-
-    _ -> Error(Nil)
   }
 }
 
@@ -482,35 +500,40 @@ pub fn parse_multipart_body(
 ) -> Result(MultipartBody, Nil) {
   let boundary = bit_array.from_string(boundary)
   let boundary_bytes = bit_array.byte_size(boundary)
-  do_parse_multipart_body(data, boundary, boundary_bytes)
-}
-
-fn do_parse_multipart_body(
-  data: BitArray,
-  boundary: BitArray,
-  boundary_bytes: Int,
-) -> Result(MultipartBody, Nil) {
   case data {
     <<"--", found:size(boundary_bytes)-bytes, _:bytes>> if found == boundary ->
       Ok(MultipartBody(<<>>, done: False, remaining: data))
-    _ -> parse_body_loop(data, boundary, boundary_bytes, <<>>)
+    _ -> parse_body_loop(data, multipart_body_patterns(boundary), 0)
   }
+}
+
+type MultipartBodyPatterns {
+  MultipartBodyPatterns(
+    prefix: BinaryPattern,
+    prefix_size: Int,
+    cr: BinaryPattern,
+  )
+}
+
+fn multipart_body_patterns(boundary: BitArray) -> MultipartBodyPatterns {
+  let prefix = <<"\r\n--", boundary:bits>>
+  MultipartBodyPatterns(
+    prefix: compile(prefix),
+    prefix_size: bit_array.byte_size(prefix),
+    cr: compile(cr),
+  )
 }
 
 fn parse_body_loop(
   data: BitArray,
-  boundary: BitArray,
-  boundary_bytes: Int,
-  body: BitArray,
+  patterns: MultipartBodyPatterns,
+  start: Int,
 ) -> Result(MultipartBody, Nil) {
-  case data {
-    <<>> | <<"\r">> ->
-      more_please_body(body, data, fn(data) {
-        parse_body_loop(data, boundary, boundary_bytes, <<>>)
-      })
-
-    <<"\r\n", rest:bits>> ->
-      case rest {
+  case split_before(data, patterns.prefix, start) {
+    Split(body, <<"\r\n", remaining:bits>> as pending) -> {
+      // The next header parser needs the boundary without the leading CRLF.
+      let boundary_bytes = patterns.prefix_size - 2
+      case remaining {
         // This string match is written as `"\r", "\n"` (instead of just
         // `"\r\n"`) to work around this compiler bug:
         // https://github.com/gleam-lang/gleam/issues/4993
@@ -519,30 +542,44 @@ fn parse_body_loop(
         // http library will work with older gleam versions on the js target.
         // So please don't change it!
         //
-        //                                        vvvvvvvvvv This one right here!
-        <<"--", found:size(boundary_bytes)-bytes, "\r", "\n", _:bits>>
-          if found == boundary
-        -> Ok(MultipartBody(body, done: False, remaining: rest))
-
+        //                              vvvvvvvvvv This one right here!
+        <<_:size(boundary_bytes)-bytes, "\r", "\n", _:bits>> ->
+          Ok(MultipartBody(chunk: body, done: False, remaining:))
         // Same goes for this match as well!
-        //                                        vvvvvvvvvv This one right here!
-        <<"--", found:size(boundary_bytes)-bytes, "-", "-", rest:bits>>
-          if found == boundary
-        -> Ok(MultipartBody(body, done: True, remaining: rest))
+        //                              vvvvvvvv This one right here!
+        <<_:size(boundary_bytes)-bytes, "-", "-", rest:bits>> ->
+          Ok(MultipartBody(chunk: body, done: True, remaining: rest))
 
-        <<_, _, _:size(boundary_bytes)-bytes, _, _, _:bits>> ->
-          parse_body_loop(rest, boundary, boundary_bytes, <<body:bits, "\r\n">>)
+        <<_:size(boundary_bytes)-bytes, _, _, _:bits>> ->
+          parse_body_loop(data, patterns, bit_array.byte_size(body) + 2)
 
-        _ ->
-          more_please_body(body, data, fn(data) {
-            parse_body_loop(data, boundary, boundary_bytes, <<>>)
-          })
+        _ -> more_please_body(body, pending, parse_body_loop(_, patterns, 0))
       }
+    }
+    _ -> {
+      // We found no complete prefix, so only a shorter suffix could start one.
+      let tail_start =
+        int.max(start, bit_array.byte_size(data) - patterns.prefix_size)
+      case find_possible_boundary_start(data, patterns.cr, tail_start) {
+        Split(body, pending) ->
+          more_please_body(body, pending, parse_body_loop(_, patterns, 0))
+        NoMatch -> more_please_body(data, <<>>, parse_body_loop(_, patterns, 0))
+      }
+    }
+  }
+}
 
-    <<char, data:bits>> ->
-      parse_body_loop(data, boundary, boundary_bytes, <<body:bits, char>>)
-
-    _ -> panic as "unreachable"
+/// Keep a possible boundary starting at a CRLF or a trailing CR.
+fn find_possible_boundary_start(
+  data: BitArray,
+  cr: BinaryPattern,
+  start: Int,
+) -> BinarySplit {
+  case split_before(data, cr, start) {
+    Split(_, <<"\r\n", _:bits>>) as split -> split
+    Split(before, <<"\r", _, _:bits>>) ->
+      find_possible_boundary_start(data, cr, bit_array.byte_size(before) + 1)
+    split -> split
   }
 }
 
@@ -553,7 +590,7 @@ fn more_please_headers(
   Ok(
     MoreRequiredForHeaders(fn(more) {
       use <- bool.guard(more == <<>>, return: Error(Nil))
-      continuation(<<existing:bits, more:bits>>)
+      continuation(append_bits(existing, more))
     }),
   )
 }
@@ -566,7 +603,7 @@ fn more_please_body(
   Ok(
     MoreRequiredForBody(chunk, fn(more) {
       use <- bool.guard(more == <<>>, return: Error(Nil))
-      continuation(<<existing:bits, more:bits>>)
+      continuation(append_bits(existing, more))
     }),
   )
 }
@@ -578,100 +615,122 @@ pub type ContentDisposition {
 pub fn parse_content_disposition(
   header: String,
 ) -> Result(ContentDisposition, Nil) {
-  parse_content_disposition_type(header, "")
-}
-
-fn parse_content_disposition_type(
-  header: String,
-  name: String,
-) -> Result(ContentDisposition, Nil) {
-  case string.pop_grapheme(header) {
-    Error(Nil) -> Ok(ContentDisposition(name, []))
-
-    Ok(#(" ", rest)) | Ok(#("\t", rest)) | Ok(#(";", rest)) -> {
-      let result = parse_rfc_2045_parameters(rest, [])
-      use parameters <- result.map(result)
-      ContentDisposition(name, parameters)
+  // Within multipart uploads, each Content-Disposition header must start with
+  // "form-data" as its name, so we special-case this here.
+  case header {
+    "form-data;" <> rest ->
+      parse_disposition_parameters(rest, "form-data", [], parameter_patterns())
+    "attachment;" <> rest ->
+      parse_disposition_parameters(rest, "attachment", [], parameter_patterns())
+    "inline;" <> rest ->
+      parse_disposition_parameters(rest, "inline", [], parameter_patterns())
+    _ -> {
+      let patterns = parameter_patterns()
+      let #(name, _, rest) = splitter.split(patterns.value_end, header)
+      parse_disposition_parameters(rest, string.lowercase(name), [], patterns)
     }
-
-    Ok(#(grapheme, rest)) ->
-      parse_content_disposition_type(rest, name <> string.lowercase(grapheme))
   }
 }
 
-fn parse_rfc_2045_parameters(
+type ParameterParseResult {
+  Assigned(name: String, value: String, rest: String)
+  Bare(name: String, rest: String)
+  InvalidParameter
+}
+
+type ParameterPatterns {
+  ParameterPatterns(value_end: splitter.Splitter, quotes: splitter.Splitter)
+}
+
+fn parameter_patterns() -> ParameterPatterns {
+  ParameterPatterns(
+    value_end: splitter.new([";", " ", "\t"]),
+    quotes: splitter.new(["\"", "\\"]),
+  )
+}
+
+fn parse_disposition_parameters(
   header: String,
+  disposition: String,
   parameters: List(#(String, String)),
-) -> Result(List(#(String, String)), Nil) {
-  case string.pop_grapheme(header) {
-    Error(Nil) -> Ok(list.reverse(parameters))
+  patterns: ParameterPatterns,
+) -> Result(ContentDisposition, Nil) {
+  case header {
+    "" -> Ok(ContentDisposition(disposition, list.reverse(parameters)))
+    ";" <> rest | " " <> rest | "\t" <> rest ->
+      parse_disposition_parameters(rest, disposition, parameters, patterns)
+    _ ->
+      case parse_parameter(header, patterns) {
+        Bare(_, _) | InvalidParameter -> Error(Nil)
+        Assigned(name, value, rest) -> {
+          let parameters = [#(name, value), ..parameters]
+          parse_disposition_parameters(rest, disposition, parameters, patterns)
+        }
+      }
+  }
+}
 
-    Ok(#(";", rest)) | Ok(#(" ", rest)) | Ok(#("\t", rest)) ->
-      parse_rfc_2045_parameters(rest, parameters)
-
-    Ok(#(grapheme, rest)) -> {
-      let acc = string.lowercase(grapheme)
-      use #(parameter, rest) <- result.try(parse_rfc_2045_parameter(rest, acc))
-      parse_rfc_2045_parameters(rest, [parameter, ..parameters])
+fn parse_parameter(
+  header: String,
+  patterns: ParameterPatterns,
+) -> ParameterParseResult {
+  case header {
+    // Common parameters in browser uploads and Link headers.
+    "name=" <> rest -> parse_parameter_value(rest, "name", patterns)
+    "filename=" <> rest -> parse_parameter_value(rest, "filename", patterns)
+    "rel=" <> rest -> parse_parameter_value(rest, "rel", patterns)
+    _ -> {
+      let #(name, rest) =
+        splitter.split_before(splitter.new(["=", ";", " ", "\t"]), header)
+      let name = string.lowercase(name)
+      case name, skip_whitespace(rest) {
+        "", _ -> InvalidParameter
+        _, "=" <> rest -> parse_parameter_value(rest, name, patterns)
+        _, rest -> Bare(name, rest)
+      }
     }
   }
 }
 
-fn parse_rfc_2045_parameter(
-  header: String,
-  name: String,
-) -> Result(#(#(String, String), String), Nil) {
-  use #(grapheme, rest) <- result.try(string.pop_grapheme(header))
-  case grapheme {
-    "=" -> parse_rfc_2045_parameter_value(rest, name)
-    _ -> parse_rfc_2045_parameter(rest, name <> string.lowercase(grapheme))
+fn skip_whitespace(input: String) -> String {
+  case input {
+    " " <> rest | "\t" <> rest -> skip_whitespace(rest)
+    _ -> input
   }
 }
 
-fn parse_rfc_2045_parameter_value(
+fn parse_parameter_value(
   header: String,
   name: String,
-) -> Result(#(#(String, String), String), Nil) {
-  case string.pop_grapheme(header) {
-    Error(Nil) -> Error(Nil)
-    Ok(#("\"", rest)) -> parse_rfc_2045_parameter_quoted_value(rest, name, "")
-    Ok(#(grapheme, rest)) ->
-      Ok(parse_rfc_2045_parameter_unquoted_value(rest, name, grapheme))
+  patterns: ParameterPatterns,
+) -> ParameterParseResult {
+  case skip_whitespace(header) {
+    "\"" <> rest ->
+      parse_quoted_parameter_value(rest, name, "", patterns.quotes)
+    rest ->
+      case splitter.split_before(patterns.value_end, rest) {
+        #("", _) -> InvalidParameter
+        #(value, rest) -> Assigned(name, value, rest)
+      }
   }
 }
 
-fn parse_rfc_2045_parameter_quoted_value(
+fn parse_quoted_parameter_value(
   header: String,
   name: String,
   value: String,
-) -> Result(#(#(String, String), String), Nil) {
-  case string.pop_grapheme(header) {
-    Error(Nil) -> Error(Nil)
-    Ok(#("\"", rest)) -> Ok(#(#(name, value), rest))
-    Ok(#("\\", rest)) -> {
-      use #(grapheme, rest) <- result.try(string.pop_grapheme(rest))
-      parse_rfc_2045_parameter_quoted_value(rest, name, value <> grapheme)
+  quotes: splitter.Splitter,
+) -> ParameterParseResult {
+  case splitter.split(quotes, header) {
+    #(before, "\"", rest) -> Assigned(name, value <> before, rest)
+    #(before, "\\", "\"" as escaped <> rest)
+    | #(before, "\\", "\\" as escaped <> rest) -> {
+      let value = value <> before <> escaped
+      parse_quoted_parameter_value(rest, name, value, quotes)
     }
-    Ok(#(grapheme, rest)) ->
-      parse_rfc_2045_parameter_quoted_value(rest, name, value <> grapheme)
-  }
-}
-
-fn parse_rfc_2045_parameter_unquoted_value(
-  header: String,
-  name: String,
-  value: String,
-) -> #(#(String, String), String) {
-  case string.pop_grapheme(header) {
-    Error(Nil) -> #(#(name, value), header)
-
-    Ok(#(";", rest)) | Ok(#(" ", rest)) | Ok(#("\t", rest)) -> #(
-      #(name, value),
-      rest,
-    )
-
-    Ok(#(grapheme, rest)) ->
-      parse_rfc_2045_parameter_unquoted_value(rest, name, value <> grapheme)
+    #(before, "\\", rest) ->
+      parse_quoted_parameter_value(rest, name, value <> before, quotes)
+    _ -> InvalidParameter
   }
 }
 
@@ -708,9 +767,10 @@ pub type HeaderLink {
 ///
 pub fn parse_link_header(header: String) -> Result(List(HeaderLink), Nil) {
   let sep = splitter.new([",", "\"", "\\"])
+  let patterns = parameter_patterns()
   header
   |> split_link_values(sep, _, [])
-  |> list.try_map(parse_link_value)
+  |> list.try_map(parse_link_value(_, patterns))
 }
 
 // Link values are comma-separated, but commas can also appear inside quoted
@@ -805,14 +865,16 @@ fn find_link_separator(
   }
 }
 
-fn parse_link_value(link_value: String) -> Result(HeaderLink, Nil) {
+fn parse_link_value(
+  link_value: String,
+  patterns: ParameterPatterns,
+) -> Result(HeaderLink, Nil) {
   case string.trim_start(link_value) {
     "<" <> after_open -> {
       use #(uri_string, params) <- result.try(string.split_once(after_open, ">"))
       use uri <- result.try(uri.parse(uri_string))
-
-      parse_link_parameters(params, [])
-      |> result.map(HeaderLink(uri, _))
+      use parameters <- result.try(parse_link_parameters(params, [], patterns))
+      Ok(HeaderLink(uri:, parameters:))
     }
     _ -> Error(Nil)
   }
@@ -821,94 +883,61 @@ fn parse_link_value(link_value: String) -> Result(HeaderLink, Nil) {
 fn parse_link_parameters(
   header: String,
   parameters: List(#(String, String)),
+  patterns: ParameterPatterns,
 ) -> Result(List(#(String, String)), Nil) {
-  case string.pop_grapheme(header) {
-    Error(Nil) -> Ok(list.reverse(parameters))
-
-    Ok(#(" ", rest)) | Ok(#("\t", rest)) ->
-      parse_link_parameters(rest, parameters)
-
-    Ok(#(";", rest)) -> parse_link_parameters_after_semicolon(rest, parameters)
-
-    _ -> Error(Nil)
-  }
-}
-
-fn parse_link_parameters_after_semicolon(
-  header: String,
-  parameters: List(#(String, String)),
-) -> Result(List(#(String, String)), Nil) {
-  case string.pop_grapheme(header) {
-    // Trailing semicolon with no parameter name is malformed
-    Error(Nil) -> Error(Nil)
-
-    Ok(#(" ", rest)) | Ok(#("\t", rest)) ->
-      parse_link_parameters_after_semicolon(rest, parameters)
-
-    Ok(#(grapheme, rest)) -> {
-      let name = string.lowercase(grapheme)
-      use #(parameter, rest) <- result.try(parse_link_parameter_name(rest, name))
-      parse_link_parameters(rest, [parameter, ..parameters])
-    }
-  }
-}
-
-fn parse_link_parameter_name(
-  header: String,
-  name: String,
-) -> Result(#(#(String, String), String), Nil) {
-  let sep = splitter.new(["=", " ", "\t", ";"])
-  case splitter.split(sep, header) {
-    #(prefix, "", "") -> Ok(#(#(name <> string.lowercase(prefix), ""), ""))
-
-    #(prefix, "=", rest) ->
-      parse_link_parameter_value(
-        string.trim_start(rest),
-        name <> string.lowercase(prefix),
-      )
-
-    #(prefix, " ", rest) | #(prefix, "\t", rest) ->
-      parse_link_parameter_after_name(
-        string.trim_start(rest),
-        name <> string.lowercase(prefix),
-      )
-
-    #(prefix, ";", rest) ->
-      Ok(#(#(name <> string.lowercase(prefix), ""), ";" <> rest))
-
-    #(prefix, _, rest) -> Ok(#(#(name <> string.lowercase(prefix), ""), rest))
-  }
-}
-
-fn parse_link_parameter_after_name(
-  header: String,
-  name: String,
-) -> Result(#(#(String, String), String), Nil) {
-  case header {
-    "" -> Ok(#(#(name, ""), ""))
-    "=" <> rest -> parse_rfc_2045_parameter_value(string.trim_start(rest), name)
-    _ -> Ok(#(#(name, ""), header))
-  }
-}
-
-fn parse_link_parameter_value(
-  header: String,
-  name: String,
-) -> Result(#(#(String, String), String), Nil) {
-  case header {
-    "" -> Error(Nil)
-    "\"" <> rest -> parse_rfc_2045_parameter_quoted_value(rest, name, "")
-    _ -> {
-      let sep = splitter.new([";", " ", "\t"])
-      case splitter.split(sep, header) {
-        #("", _, _) -> Error(Nil)
-        #(value, ";", after) -> Ok(#(#(name, value), ";" <> after))
-        #(value, _, after) -> Ok(#(#(name, value), after))
+  case skip_whitespace(header) {
+    "" -> Ok(list.reverse(parameters))
+    ";" <> rest ->
+      case parse_parameter(skip_whitespace(rest), patterns) {
+        InvalidParameter -> Error(Nil)
+        Bare(name, rest) ->
+          parse_link_parameters(rest, [#(name, ""), ..parameters], patterns)
+        Assigned(name, value, rest) ->
+          parse_link_parameters(rest, [#(name, value), ..parameters], patterns)
       }
-    }
+    _ -> Error(Nil)
   }
 }
 
 @deprecated("Use #(String, String) instead")
 pub type Header =
   #(String, String)
+
+// BINARY PATTERN --------------------------------------------------------------
+
+/// A BinaryPattern can be used to find a sequence of bytes more efficiently
+/// than pattern-matching individually.
+type BinaryPattern
+
+/// Compile a non-empty, byte-aligned sequence of whole bytes.
+@external(erlang, "binary", "compile_pattern")
+@external(javascript, "../gleam_http_ffi.mjs", "compile")
+fn compile(pattern: BitArray) -> BinaryPattern
+
+@internal
+pub type BinarySplit {
+  Split(prefix: BitArray, suffix: BitArray)
+  NoMatch
+}
+
+@external(erlang, "gleam_http_ffi", "split_binary_once")
+@external(javascript, "../gleam_http_ffi.mjs", "splitBinaryOnce")
+fn split_binary_once(data: BitArray, pattern: BinaryPattern) -> BinarySplit
+
+// Search from the byte offset and keep the delimiter in the second half.
+@external(erlang, "gleam_http_ffi", "split_before")
+@external(javascript, "../gleam_http_ffi.mjs", "splitBefore")
+fn split_before(
+  data: BitArray,
+  pattern: BinaryPattern,
+  start: Int,
+) -> BinarySplit
+
+/// Appends 2 BitArrays. Faster than bit_array.append or using a bit pattern.
+fn append_bits(prefix: BitArray, suffix: BitArray) -> BitArray {
+  case prefix, suffix {
+    <<>>, _ -> suffix
+    _, <<>> -> prefix
+    _, _ -> <<prefix:bits, suffix:bits>>
+  }
+}

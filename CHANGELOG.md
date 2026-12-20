@@ -1,5 +1,30 @@
 # Changelog
 
+## Unreleased
+
+- The minimum supported Gleam version is now v1.13.0.
+- The performance of `parse_multipart_headers`, `parse_multipart_body`,
+  and `parse_content_disposition` has been improved.
+- The performance of `parse_link_header` has been improved on the JavaScript
+  target.
+- Fixed a bug where `parse_multipart_headers` could skip the first part of a
+  message if the opening boundary was split across chunks.
+- Fixed a bug where `parse_content_disposition` included spaces and tabs around
+  `=` in parameter names and values.
+- Fixed a bug where `parse_content_disposition` could miss a delimiter followed
+  by a Unicode combining mark.
+- Fixed a bug where `parse_content_disposition` treated the semicolon in
+  `filename=; size=42` as the filename.
+- Fixed a bug where `parse_content_disposition` could combine two parameters
+  when the first was missing a value. For example, it parsed `flag; size=42`
+  as a single parameter named `flag; size`.
+- Fixed a bug where `parse_content_disposition` and `parse_link_header` would
+  accept parameters with no names, such as `=x=y`.
+- Fixed a bug where `parse_link_header` rejected unquoted values followed by
+  another parameter when there was whitespace before `=`, as in
+  `rel = next; title="Page"`.
+
+
 ## v4.5.0 - 2026-10-09
 
 - The `gleam/http` module gains the `HeaderLink` type and `parse_link_header`

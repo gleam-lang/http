@@ -147,6 +147,49 @@ pub fn parse_content_disposition_1_test() {
   assert http.parse_content_disposition("file; filename=\"file2") == Error(Nil)
 }
 
+pub fn content_disposition_parameter_name_test() {
+  let expected =
+    http.ContentDisposition("attachment", [
+      #("x", "\u{301}value"),
+      #("y", "\u{feff}value"),
+    ])
+
+  assert http.parse_content_disposition(
+      "attachment; x=\u{301}value; y=\u{feff}value",
+    )
+    == Ok(expected)
+
+  assert http.parse_content_disposition("attachment; flag; size=42")
+    == Error(Nil)
+  assert http.parse_content_disposition("attachment; =z=a=b") == Error(Nil)
+}
+
+pub fn content_disposition_parameter_whitespace_test() {
+  assert http.parse_content_disposition("attachment; filename= report.pdf")
+    == Ok(http.ContentDisposition("attachment", [#("filename", "report.pdf")]))
+  assert http.parse_content_disposition(
+      "attachment; filename = \"report.pdf\"; x\t=\t\" a\"; y=\"\"",
+    )
+    == Ok(
+      http.ContentDisposition("attachment", [
+        #("filename", "report.pdf"),
+        #("x", " a"),
+        #("y", ""),
+      ]),
+    )
+  assert http.parse_content_disposition("attachment; filename=; size=42")
+    == Error(Nil)
+  assert http.parse_content_disposition("attachment; filename= \t")
+    == Error(Nil)
+}
+
+pub fn content_disposition_escapes_test() {
+  assert http.parse_content_disposition("file; name=\"a\\\\b\\q\\\"c\"; x=\"\"")
+    == Ok(http.ContentDisposition("file", [#("name", "a\\bq\"c"), #("x", "")]))
+  assert http.parse_content_disposition("file; name=\"a\\") == Error(Nil)
+  assert http.parse_content_disposition("file; name=") == Error(Nil)
+}
+
 pub fn parse_link_header_test() {
   let assert Ok(uri1) = uri.parse("https://example.com/page2")
   let assert Ok(uri2) = uri.parse("https://example.com")
@@ -194,6 +237,22 @@ pub fn parse_link_header_test() {
     ])
 
   assert http.parse_link_header("") == Ok([])
+}
+
+pub fn link_parameter_separator_test() {
+  let assert Ok(uri) = uri.parse("https://example.com")
+  assert http.parse_link_header(
+      "<https://example.com>; rel = next; flag; title\t=\t\"Page\"",
+    )
+    == Ok([
+      http.HeaderLink(uri, [#("rel", "next"), #("flag", ""), #("title", "Page")]),
+    ])
+
+  assert http.parse_link_header("<https://example.com>; rel = next title=x")
+    == Error(Nil)
+  assert http.parse_link_header("<https://example.com>; rel = ; title=x")
+    == Error(Nil)
+  assert http.parse_link_header("<https://example.com>; =x") == Error(Nil)
 }
 
 pub fn parse_link_header_multiple_links_test() {
