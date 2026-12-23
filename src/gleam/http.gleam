@@ -1,7 +1,6 @@
 //// Functions and types for working with HTTP Gleam.
 
 import gleam/bit_array
-import gleam/bool
 import gleam/int
 import gleam/list
 import gleam/result
@@ -301,7 +300,10 @@ pub fn parse_multipart_headers(
 ) -> Result(MultipartHeaders, Nil) {
   let boundary = bit_array.from_string(boundary)
   let boundary_bytes = bit_array.byte_size(boundary)
-  do_parse_multipart_headers(data, boundary, boundary_bytes)
+  case data {
+    <<_:bytes>> -> do_parse_multipart_headers(data, boundary, boundary_bytes)
+    _ -> Error(Nil)
+  }
 }
 
 fn do_parse_multipart_headers(
@@ -503,7 +505,8 @@ pub fn parse_multipart_body(
   case data {
     <<"--", found:size(boundary_bytes)-bytes, _:bytes>> if found == boundary ->
       Ok(MultipartBody(<<>>, done: False, remaining: data))
-    _ -> parse_body_loop(data, multipart_body_patterns(boundary), 0)
+    <<_:bytes>> -> parse_body_loop(data, multipart_body_patterns(boundary), 0)
+    _ -> Error(Nil)
   }
 }
 
@@ -584,28 +587,29 @@ fn find_possible_boundary_start(
 }
 
 fn more_please_headers(
-  existing: BitArray,
-  continuation: fn(BitArray) -> Result(MultipartHeaders, Nil),
+  pending: BitArray,
+  parse: fn(BitArray) -> Result(MultipartHeaders, Nil),
 ) -> Result(MultipartHeaders, Nil) {
-  Ok(
-    MoreRequiredForHeaders(fn(more) {
-      use <- bool.guard(more == <<>>, return: Error(Nil))
-      continuation(append_bits(existing, more))
-    }),
-  )
+  Ok(MoreRequiredForHeaders(resume(pending, _, parse)))
 }
 
 fn more_please_body(
   chunk: BitArray,
-  existing: BitArray,
-  continuation: fn(BitArray) -> Result(MultipartBody, Nil),
+  pending: BitArray,
+  parse: fn(BitArray) -> Result(MultipartBody, Nil),
 ) -> Result(MultipartBody, Nil) {
-  Ok(
-    MoreRequiredForBody(chunk, fn(more) {
-      use <- bool.guard(more == <<>>, return: Error(Nil))
-      continuation(append_bits(existing, more))
-    }),
-  )
+  Ok(MoreRequiredForBody(chunk, resume(pending, _, parse)))
+}
+
+fn resume(
+  pending: BitArray,
+  more: BitArray,
+  parse: fn(BitArray) -> Result(a, Nil),
+) -> Result(a, Nil) {
+  case more {
+    <<_, _:bytes>> -> parse(append_bits(pending, more))
+    _ -> Error(Nil)
+  }
 }
 
 pub type ContentDisposition {
