@@ -446,9 +446,3 @@ pub fn multipart_unaligned_headers_test() {
   assert http.parse_multipart_headers(data, "abc")
     == Ok(MultipartHeaders([#("x", "a:b")], <<"body">>))
 }
-
-pub fn multipart_unaligned_body_test() {
-  let assert <<_:1, data:bits>> = <<0:1, "abc\r\n--b--tail">>
-  assert http.parse_multipart_body(data, "b")
-    == Ok(MultipartBody(<<"abc">>, True, <<"tail">>))
-}

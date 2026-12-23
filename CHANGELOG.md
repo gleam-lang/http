@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- The minimum supported Gleam version is now v1.13.0.
+- The minimum supported Gleam version is now v1.15.2.
 - The performance of `parse_multipart_headers`, `parse_multipart_body`,
   and `parse_content_disposition` has been improved.
 - The performance of `parse_link_header` has been improved on the JavaScript
