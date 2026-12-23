@@ -391,3 +391,58 @@ It DOES end with a linebreak.\r
       "\r\n\r\nThis is the epilogue.  It is also to be ignored.":utf8,
     >>
 }
+
+pub fn multipart_binary_body_test() {
+  let payload = <<0, 255, 13, 13, 10, "--frontier-X\r\n--frontieX--", 128>>
+  let input = <<payload:bits, "\r\n--frontier--tail">>
+  use #(before, after) <- list.each(slices(<<>>, input, []))
+  let assert Ok(part) = http.parse_multipart_body(before, "frontier")
+  case part {
+    MoreRequiredForBody(chunk, continue) -> {
+      let assert Ok(MultipartBody(body, True, rest)) = continue(after)
+      assert <<chunk:bits, body:bits>> == payload
+      assert rest == <<"tail">>
+    }
+    MultipartBody(body, done, rest) -> {
+      assert done
+      assert body == payload
+      assert <<rest:bits, after:bits>> == <<"tail">>
+    }
+  }
+}
+
+pub fn multipart_incomplete_boundary_test() {
+  let assert Ok(MoreRequiredForBody(first, continue)) =
+    http.parse_multipart_body(<<"abc\r">>, "frontier")
+  assert first == <<"abc">>
+  let assert Ok(MoreRequiredForBody(second, continue)) =
+    continue(<<"\n--frontier-">>)
+  assert second == <<>>
+  assert continue(<<>>) == Error(Nil)
+  assert continue(<<"-">>) == Ok(MultipartBody(<<>>, True, <<>>))
+}
+
+pub fn multipart_opening_boundary_split_test() {
+  let body = <<"first\r\n--abc\r\nX: two\r\n\r\nsecond\r\n--abc--">>
+  use #(before, after) <- list.each(slices(<<>>, <<"--abc">>, []))
+  let assert Ok(MoreRequiredForHeaders(continue)) =
+    http.parse_multipart_headers(before, "abc")
+  assert continue(<<after:bits, "\r\nX: one\r\n\r\n", body:bits>>)
+    == Ok(MultipartHeaders([#("x", "one")], body))
+}
+
+pub fn multipart_opening_boundary_continuations_test() {
+  let assert Ok(MoreRequiredForHeaders(continue)) =
+    http.parse_multipart_headers(<<"-">>, "abc")
+  let assert Ok(MoreRequiredForHeaders(continue)) = continue(<<"-a">>)
+  assert continue(<<>>) == Error(Nil)
+  assert continue(<<"bc--tail">>) == Ok(MultipartHeaders([], <<"tail">>))
+  assert continue(<<"bd\r\n--abc\r\nX: one\r\n\r\nbody">>)
+    == Ok(MultipartHeaders([#("x", "one")], <<"body">>))
+}
+
+pub fn multipart_unaligned_headers_test() {
+  let assert <<_:1, data:bits>> = <<0:1, "--abc\r\nX: a:b\r\n\r\nbody">>
+  assert http.parse_multipart_headers(data, "abc")
+    == Ok(MultipartHeaders([#("x", "a:b")], <<"body">>))
+}
